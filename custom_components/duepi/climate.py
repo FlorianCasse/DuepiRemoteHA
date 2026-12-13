@@ -31,6 +31,13 @@ from .device import build_device_info
 
 FAN_MODES = [str(i) for i in range(MIN_POWER, MAX_POWER + 1)]
 
+# Home Assistant 2026.11 renamed the climate temperature properties to native_*
+# (the old names log a deprecation warning and are removed in 2027.11). Older
+# versions, still allowed by hacs.json, only know the old names, so the entity
+# implements whichever set the running version provides, never both.
+# https://developers.home-assistant.io/blog/2026/10/08/climate-native-temperature/
+NATIVE_TEMPERATURE_API = hasattr(ClimateEntity, "native_current_temperature")
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -47,7 +54,10 @@ class DuepiClimateEntity(CoordinatorEntity[DuepiCoordinator], ClimateEntity):
 
     _attr_has_entity_name = True
     _attr_name = None  # Use device name
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    if NATIVE_TEMPERATURE_API:
+        _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    else:
+        _attr_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_target_temperature_step = 1.0
     _attr_min_temp = MIN_TEMPERATURE
     _attr_max_temp = MAX_TEMPERATURE
@@ -101,19 +111,41 @@ class DuepiClimateEntity(CoordinatorEntity[DuepiCoordinator], ClimateEntity):
                 return HVACAction.IDLE
         return HVACAction.HEATING
 
-    @property
-    def current_temperature(self) -> float | None:
+    def _room_temperature(self) -> float | None:
         """Return the stove's room temperature reading."""
         if self.coordinator.data:
             return self.coordinator.data.room_temperature
         return None
 
-    @property
-    def target_temperature(self) -> float | None:
+    def _set_temperature(self) -> float | None:
         """Return the target temperature."""
         if self.coordinator.data:
             return self.coordinator.data.set_temperature
         return None
+
+    if NATIVE_TEMPERATURE_API:
+
+        @property
+        def native_current_temperature(self) -> float | None:
+            """Return the stove's room temperature reading."""
+            return self._room_temperature()
+
+        @property
+        def native_target_temperature(self) -> float | None:
+            """Return the target temperature."""
+            return self._set_temperature()
+
+    else:
+
+        @property
+        def current_temperature(self) -> float | None:
+            """Return the stove's room temperature reading (HA < 2026.11)."""
+            return self._room_temperature()
+
+        @property
+        def target_temperature(self) -> float | None:
+            """Return the target temperature (HA < 2026.11)."""
+            return self._set_temperature()
 
     @property
     def fan_mode(self) -> str | None:

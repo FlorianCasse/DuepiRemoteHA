@@ -17,6 +17,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
+    DuepiAlreadyOnError,
     DuepiApiError,
     DuepiAuthError,
     DuepiClient,
@@ -59,6 +60,10 @@ def _stove_off_as_user_error() -> Iterator[None]:
     except DuepiStoveOffError as err:
         raise HomeAssistantError(
             translation_domain=DOMAIN, translation_key="stove_off"
+        ) from err
+    except DuepiAlreadyOnError as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN, translation_key="already_on"
         ) from err
     except DuepiStartRefusedError as err:
         raise HomeAssistantError(

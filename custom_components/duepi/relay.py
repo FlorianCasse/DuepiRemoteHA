@@ -29,6 +29,7 @@ from typing import TypeVar
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .api import (
+    DuepiAlreadyOnError,
     DuepiConnectionError,
     DuepiApiError,
     DuepiProtocolError,
@@ -78,6 +79,8 @@ LOCK_WAIT = 20.0
 # MyDPRemote keeps its own setpoint.
 QUEUED_SETPOINT_WINDOW = 3600.0
 _MAX_FRAME_BYTES = 512
+# Bytes without a frame start discarded while waiting for one reply.
+_MAX_DISCARD_BYTES = _MAX_FRAME_BYTES
 
 _READ_COMMAND = re.compile(r"^R[CD][0-9A-F]{4}$")
 _WRITE_COMMAND = re.compile(r"^RF00[0-5]0$|^RF2[0-9A-F]{2}0$")
@@ -120,20 +123,34 @@ PHASE_OFF = 0
 PHASE_HEATING = 0x0201
 STAGE_IGNITION = 0x01  # High byte of every ignition phase code (0x01xx).
 STAGE_SHUTDOWN = 0x08  # High byte of the shutdown phase (0x0801 observed).
+# High byte of the eco stand-by phases (0x1001-0x1003 = 4097-4099, issue #19):
+# the stove is in service with the flame out and restarts heating by itself
+# when the room cools down.
+STAGE_STANDBY = 0x10
+IGNITION = PhaseInfo(label="Ignition", running=False, flame_on=True)
 SHUTDOWN = PhaseInfo(label="Shutdown", running=False, flame_on=False, power_on=False)
+# Stand-by is on (HA shows heat mode, idle action) but never "running": power
+# and setpoint writes are only sent once the stove is back in stable heating,
+# and a turn-on sends nothing (see DuepiRelayClient.async_turn_on).
+STANDBY = PhaseInfo(label="Standby", running=False, flame_on=False)
 
-# Codes observed on a real stove (2026-11-06). The high byte is the stage.
-# Only stable heating is "running": power and setpoint writes are refused in
-# every other phase, including unknown ones. Labels keep the keywords that
-# climate.py and state_has_problem() parse ("heating", "idle", ...).
+# Exact codes observed on real stoves (2026-11-06 and issue #19). The high byte
+# is the stage. Only stable heating is "running": power and setpoint writes are
+# refused in every other phase, including unknown ones. Labels keep the
+# keywords that climate.py and state_has_problem() parse ("heating",
+# "standby", ...).
 PHASES: dict[int, PhaseInfo] = {
     PHASE_OFF: PhaseInfo(label="Off", running=False, flame_on=False, power_on=False),
-    0x0101: PhaseInfo(label="Ignition", running=False, flame_on=True),
-    0x0102: PhaseInfo(label="Ignition", running=False, flame_on=True),
-    0x0104: PhaseInfo(label="Ignition", running=False, flame_on=True),
     0x0200: PhaseInfo(label="Cleaning", running=False, flame_on=True),
     PHASE_HEATING: PhaseInfo(label="Heating", running=True, flame_on=True),
     0x0401: PhaseInfo(label="Cleaning", running=False, flame_on=True),
+}
+# Whole families, by high byte, for codes not listed above. Other codes of the
+# 0x02xx and 0x04xx families stay unknown: only 0x0201 is stable heating.
+STAGES: dict[int, PhaseInfo] = {
+    STAGE_IGNITION: IGNITION,  # 0x0101-0x0105 seen (0x0105 = 261, issue #19).
+    STAGE_SHUTDOWN: SHUTDOWN,
+    STAGE_STANDBY: STANDBY,
 }
 
 
@@ -218,10 +235,10 @@ def setpoint_command(temperature: int) -> str:
 
 
 def phase_info(phase: int) -> PhaseInfo | None:
-    """Return the meaning of a phase code; every 0x08xx code is shutdown."""
-    if phase >> 8 == STAGE_SHUTDOWN:
-        return SHUTDOWN
-    return PHASES.get(phase)
+    """Return the meaning of a phase code: exact code first, then its family."""
+    if phase in PHASES:
+        return PHASES[phase]
+    return STAGES.get(phase >> 8)
 
 
 def is_running(phase: int, real_power: int) -> bool:
@@ -301,31 +318,57 @@ class _Session:
         return decode_frame(self._key, frame)
 
     async def _read_frame(self, command: str) -> bytes:
-        """Return the next encrypted frame, skipping unsolicited cleartext ones.
+        """Return the next encrypted frame, skipping what cannot be one.
 
         During ignition the relay was seen sending a cleartext frame
         (ESC + 8 hex chars + "&") before the encrypted reply. Cleartext is not
         authenticated by the device key, so it is never used as stove state.
+        A frame starts at the last ESC before its "&" (ESC is not a base64
+        character), so every byte before that ESC is junk (the tail of an
+        earlier frame, issue #19): it is discarded and counted, whatever the
+        TCP segmentation, and more than _MAX_DISCARD_BYTES of it in one reply
+        is an error. The whole wait for one frame is capped at FRAME_TIMEOUT.
         """
         buffer = b""
+        discarded = 0
+        deadline = asyncio.get_running_loop().time() + FRAME_TIMEOUT
         while True:
-            end = buffer.find(_FRAME_END)
-            while end != -1:
-                start = buffer.rfind(_FRAME_START, 0, end)
+            while True:
+                end = buffer.find(_FRAME_END)
+                start = buffer.rfind(_FRAME_START, 0, len(buffer) if end == -1 else end)
                 if start == -1:
-                    # Malformed relay output, not a decryption failure: never
-                    # reported as a wrong device code.
-                    raise DuepiTransportError(f"Relay reply to {command} has no frame start")
-                frame, buffer = buffer[start : end + 1], buffer[end + 1 :]
+                    # No frame start yet: everything up to "&" (or all of it)
+                    # is junk. Never reported as a wrong device code.
+                    junk = len(buffer) if end == -1 else end + 1
+                else:
+                    junk = start
+                if junk:
+                    discarded += junk
+                    buffer = buffer[junk:]
+                    if discarded > _MAX_DISCARD_BYTES:
+                        raise DuepiTransportError(
+                            f"Relay reply to {command} has no frame start"
+                        )
+                    _LOGGER.debug(
+                        "Discarded %d bytes without a frame start while waiting for %s",
+                        junk,
+                        command,
+                    )
+                    continue
+                if end == -1:
+                    break  # A frame start without its end yet: read more.
+                frame, buffer = buffer[: end + 1], buffer[end + 1 :]
                 if _CLEARTEXT_FRAME.fullmatch(frame):
                     _LOGGER.debug("Skipping cleartext relay frame while waiting for %s", command)
-                    end = buffer.find(_FRAME_END)
                     continue
                 return frame
             if len(buffer) > _MAX_FRAME_BYTES:
                 raise DuepiTransportError(f"Relay reply to {command} is too long")
+            time_left = deadline - asyncio.get_running_loop().time()
             try:
-                chunk = await asyncio.wait_for(self._reader.read(256), FRAME_TIMEOUT)
+                if time_left <= 0:
+                    raise TimeoutError
+                chunk = await asyncio.wait_for(self._reader.read(256), time_left)
             except TimeoutError as err:
                 raise DuepiTransportError(f"No relay reply to {command}") from err
             if not chunk:
@@ -458,6 +501,11 @@ class DuepiRelayClient:
                 return
             if not ignite:
                 raise DuepiStoveOffError("The stove is not heating; refusing to start it")
+            if phase >> 8 == STAGE_STANDBY:
+                # Eco stand-by is already on: it restarts heating by itself. A
+                # power command here is not needed and its effect on every
+                # firmware is unknown, so nothing is sent (issue #19).
+                raise DuepiAlreadyOnError("The stove is in eco stand-by; nothing sent")
             if self._in_startup_guard():
                 raise DuepiStartRefusedError("Integration just loaded; not starting yet")
             if phase == PHASE_OFF:
