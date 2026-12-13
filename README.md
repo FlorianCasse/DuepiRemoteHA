@@ -144,14 +144,14 @@ This is why Home Assistant and MyDPRemote can disagree (issue #19: 25 °C in Hom
 | Phase code | Shown as | Climate | Power / target changes |
 |---|---|---|---|
 | 0 | Off | off | refused (turn on ignites) |
-| 0x01xx (257-261…) | Ignition | heat, heating | refused; target held until heating |
+| 0x01xx (257-261…) | Ignition | heat, heating | refused; a target set now is sent once heating only within an hour of a start from Home Assistant, otherwise held for the next Home Assistant start (see Safety) |
 | 0x0201 (513) | Heating | heat, heating | allowed |
 | 0x0200, 0x0401 (512, 1025) | Cleaning | heat, heating | refused; target held until heating |
 | 0x08xx (2049…) | Shutdown | off | refused |
-| 0x10xx (4097-4099) | Standby (eco stand-by) | heat, idle | refused; target held until heating |
+| 0x10xx (4097-4099) | Standby (eco stand-by) | heat, idle | refused; target held until heating, including through a re-ignition |
 | any other | Phase N | heat, heating | refused |
 
-In **eco stand-by** the stove is in service with the flame out and restarts heating by itself when the room cools down, so Home Assistant shows it on (heat mode) and idle; operating hours and pellet use do not count it. **Turn off** sends the off command, as from any other phase. **Turn on** sends nothing ("The stove is already on, in eco stand-by…"): the stove is already on, and a power command sent in stand-by is not needed.
+In **eco stand-by** the stove is in service with the flame out and restarts heating by itself when the room cools down, so Home Assistant shows it on (heat mode) and idle; operating hours and pellet use do not count it. **Turn off** sends the off command, as from any other phase. **Turn on** sends nothing ("The stove is already on, in eco stand-by…"): the stove is already on, and a power command sent in stand-by is not needed. A target changed while the stove re-ignites by itself after stand-by (phase 0x01xx, no start from Home Assistant in the last hour) follows the ignition rule above: it waits for the next start from Home Assistant; set it during stand-by or once heating instead.
 
 The cloud can briefly report a healthy stove offline during its periodic heartbeat.
 The integration waits 120 seconds before publishing a disconnect, while restoring
