@@ -6,6 +6,8 @@
 
 Control a Duepi pellet stove from Home Assistant, either through the [dpremoteiot.com](https://dpremoteiot.com) cloud API or through the Duepi relay server used by the MyDPRemote app.
 
+**Version 2.1.0** improves relay reply handling, recognises eco stand-by and additional ignition/shutdown phases, and supports Home Assistant's native climate temperature API. Upgrading from 2.0.0 requires no configuration change; restart Home Assistant after installing the update.
+
 ## Features
 
 - **Two transports** — dpremoteiot.com account, or the Duepi relay (no account needed, reads the stove's real running power, fumes temperature, phase and error code)
@@ -26,6 +28,8 @@ Control a Duepi pellet stove from Home Assistant, either through the [dpremoteio
 - For the **cloud** transport: an account on [dpremoteiot.com](https://dpremoteiot.com) with your stove added.
 - For the **Duepi relay** transport: the module's device code (printed on the module label) and the relay server and port shown in the MyDPRemote app settings (for example `duepiwebserver4.com`, port `3000`; each module may use a different server).
 - Home Assistant 2024.6.0 or later.
+
+On Home Assistant 2026.11 and later, the climate entity uses the `native_*` temperature properties when the climate base class provides them. Older versions keep the previous temperature properties; the minimum supported Home Assistant version is unchanged.
 
 ## Installation
 
@@ -124,7 +128,7 @@ All entities are grouped under a single **Duepi Pellet Stove** device:
 | Problem | Binary sensor | Active when an alarm field or alarm/error status is reported |
 | Alarm | Sensor | Cloud alarm text/code, or `E<code>` from the relay error code; disabled by default because fields vary by stove |
 | Last seen | Sensor | Last UTC time the cloud explicitly reported the stove online, or the relay last read it |
-| Operating hours | Sensor | Restored cumulative time while the stove is on |
+| Operating hours | Sensor | Restored cumulative time while the stove has a flame (relay eco stand-by excluded) |
 | Pellet consumption (estimated) | Sensor | Restored consumption estimate based on runtime and power, disabled by default |
 | Power level | Number | Slider to adjust power level (1-5) |
 | Real power | Sensor | *Relay only.* Power level the stove actually runs at, as shown on the stove display (0 when off); it modulates below the setting |
@@ -137,21 +141,28 @@ With the relay transport, the **Power level** slider, sensor and presets follow 
 
 The stove does not report its target temperature to the relay, so the thermostat shows the last target set from Home Assistant (initially the **Comfort/default temperature** option). This value is kept in memory only: after a Home Assistant restart, an integration reload or an option change, it returns to the Comfort/default temperature and a target waiting to be sent is dropped. A target changed on the stove panel is not visible in Home Assistant.
 
-This is why Home Assistant and MyDPRemote can disagree (issue #19: 25 °C in Home Assistant, 20 °C in MyDPRemote): the 25 °C is the Comfort/default option, not a value read from the stove. Likewise the **Power setting** is read from the stove's power-setting register (RD3000), whereas MyDPRemote may show the last level it sent itself; one Kalor Redonda 10 in eco stand-by reported setting 1 while MyDPRemote showed 5/5. Home Assistant does not read the registers that echo the last remote command (RC5000/RC6000), because they do not follow panel changes. If the two keep disagreeing once the stove is back in stable heating, please report the **Power setting** and **Phase code** values.
+This is why Home Assistant and MyDPRemote can disagree (issue #19: 25 °C in Home Assistant, 20 °C in MyDPRemote): the 25 °C is the Comfort/default option, not a value read from the stove. Likewise the **Power setting** is read from the stove's power-setting register (RD3000), whereas MyDPRemote may show the last level it sent itself; this explanation of the power mismatch is not verified. One Kalor Redonda 10 in eco stand-by reported setting 1 while MyDPRemote showed 5/5. Home Assistant does not read the registers that echo the last remote command (RC5000/RC6000), because they do not follow panel changes. If the two keep disagreeing once the stove is back in stable heating, please report the **Power setting** and **Phase code** values.
 
-**Relay phases** — the phase code is mapped by family (its high byte):
+**Relay phases** — ignition, shutdown and stand-by are mapped by family (the high byte); off, heating and cleaning use exact codes:
 
 | Phase code | Shown as | Climate | Power / target changes |
 |---|---|---|---|
-| 0 | Off | off | refused (turn on ignites) |
-| 0x01xx (257-261…) | Ignition | heat, heating | refused; a target set now is sent once heating only within an hour of a start from Home Assistant, otherwise held for the next Home Assistant start (see Safety) |
-| 0x0201 (513) | Heating | heat, heating | allowed |
-| 0x0200, 0x0401 (512, 1025) | Cleaning | heat, heating | refused; target held until heating |
-| 0x08xx (2049…) | Shutdown | off | refused |
-| 0x10xx (4097-4099) | Standby (eco stand-by) | heat, idle | refused; target held until heating, including through a re-ignition |
-| any other | Phase N | heat, heating | refused |
+| 0 | Off | off | power refused; target held for a Home Assistant start (turn on ignites; see Safety) |
+| 0x01xx (257-261…) | Ignition | heat, heating | power refused; a target set now is sent once heating only within an hour of a start from Home Assistant, otherwise held for the next Home Assistant start (see Safety) |
+| 0x0201 (513) | Heating | heat, heating | allowed only with real power ≥ 1 and no safety guard active (see Safety) |
+| 0x0200, 0x0401 (512, 1025) | Cleaning | heat, heating | power refused; target held until heating |
+| 0x08xx (2049…) | Shutdown | off | power refused; target held for a Home Assistant start |
+| 0x10xx (4097-4099 observed) | Standby (eco stand-by) | heat, idle | power refused; target held until heating, including through a re-ignition |
+| any other | Phase N | heat, heating | power refused; target held until stable heating (subject to Safety) |
 
-In **eco stand-by** the stove is in service with the flame out and restarts heating by itself when the room cools down, so Home Assistant shows it on (heat mode) and idle; operating hours and pellet use do not count it. **Turn off** sends the off command, as from any other phase. **Turn on** sends nothing ("The stove is already on, in eco stand-by…"): the stove is already on, and a power command sent in stand-by is not needed. A target changed while the stove re-ignites by itself after stand-by (phase 0x01xx, no start from Home Assistant in the last hour) follows the ignition rule above: it waits for the next start from Home Assistant; set it during stand-by or once heating instead.
+### Eco stand-by (Duepi relay)
+
+In **eco stand-by** the stove is in service with the flame out and restarts heating by itself when the room cools down, so Home Assistant shows it on (heat mode) and idle; operating hours and estimated pellet use do not count it. This operating phase is separate from the **Eco preset**, which selects a configured temperature and power.
+
+- **Turn on** sends no write command and reports "The stove is already on, in eco stand-by…".
+- **Power changes and Eco/Comfort presets** are refused while the stove reads as stand-by.
+- **Target temperature** changes are held until stable heating resumes, including through an automatic re-ignition. A target changed during that re-ignition instead (phase 0x01xx, no start from Home Assistant in the last hour) follows the ignition rule in the table: it waits for the next start from Home Assistant; set it during stand-by or once heating instead.
+- **Turn off** sends the off command and drops any queued target. Power changes stay locked until a poll sees off or shutdown, or the 10-minute lock expires. **Complete shutdown from stand-by is not confirmed on the Kalor Redonda 10.**
 
 The cloud can briefly report a healthy stove offline during its periodic heartbeat.
 The integration waits 120 seconds before publishing a disconnect, while restoring
@@ -345,8 +356,9 @@ With the Duepi relay transport:
 
 - **Power level may be ignored on startup** — some stove models always start at a fixed power level regardless of the `settedPower` value. When the stove is turned on from Home Assistant, the integration re-sends the desired power once, when the stove first reports nominal heating, so the configured level applies after ignition. Stoves started from their panel or the vendor app are left alone. This only applies to the cloud transport: the relay reads the real power, so it does not need the re-send.
 - **Cloud dependency** — both transports require internet connectivity: dpremoteiot.com for the cloud transport, the Duepi relay server for the relay transport. Neither talks to the stove over the local network.
-- **Relay phases** — phase families were reported on three stoves (see the table in *Entities*): off, ignition, stable heating, brazier cleaning, shutdown (shown as off while it cools down) and eco stand-by. Any other code shows as "Phase N" and is treated as not heating, so power and target changes are refused while it is shown. Please report the phase codes your stove goes through, especially on Hydro models.
-- **Off from eco stand-by** — the off command sent in stand-by is expected to stop the stove completely, as it does from heating; this has not been confirmed on every model yet.
+- **Relay phases** — phase codes were reported on three stoves (see the table in *Entities*): off, ignition, stable heating, brazier cleaning, shutdown (shown as off while it cools down) and eco stand-by. Any other code shows as "Phase N": the climate entity shows heat/heating, but the relay refuses power writes and holds targets until stable heating and the safety guards allow them. Please report the phase codes your stove goes through, especially on Hydro models.
+- **Off from eco stand-by** — the off command sent in stand-by is expected to stop the stove completely, as it does from heating; complete shutdown from stand-by is **not confirmed on the Kalor Redonda 10**.
+- **Relay reply limits** — up to 512 stray bytes without a frame start are discarded per reply. The whole wait for that reply, including skipped cleartext frames, is capped at 4 seconds; a slower reply or excess stray bytes makes the poll fail. The next scheduled poll retries.
 - **Relay and MyDPRemote** — Home Assistant opens a short connection to the relay at each poll (about 1 s every 30 s). Whether MyDPRemote keeps working at the same time has not been confirmed yet; please report it.
 - **No relay reconfigure step** — the server, port and device code of a relay entry cannot be changed in place; delete and re-add the entry.
 - **HTML scraping fallback** — state detection primarily uses JSON data embedded in the dashboard HTML, with regex parsing as a fallback. If dpremoteiot.com changes their layout, the integration may need updating.

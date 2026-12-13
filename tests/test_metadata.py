@@ -38,10 +38,11 @@ def test_french_translation_has_the_same_key_structure() -> None:
 
 
 def test_release_metadata_is_consistent() -> None:
-    """Manifest and HACS metadata agree on the v2.0 release contract."""
+    """Manifest and HACS metadata agree on the v2.1 release contract."""
     manifest = _load_json(INTEGRATION / "manifest.json")
     hacs = _load_json(ROOT / "hacs.json")
-    assert manifest["version"] == "2.0.0"
+    assert manifest["version"] == "2.1.0"
+    assert hacs["homeassistant"] == "2024.6.0"
     # GitHub's release-download redirect currently sends a >8 KiB header that
     # aiohttp (HACS) rejects, so HACS must fetch files instead of the zip asset.
     assert "zip_release" not in hacs
