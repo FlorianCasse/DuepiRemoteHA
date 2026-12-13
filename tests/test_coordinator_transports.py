@@ -246,3 +246,24 @@ def test_update_failure_names_the_relay(duepi_test_modules: SimpleNamespace) -> 
     coordinator = _coordinator(duepi, client, [])
     with pytest.raises(Exception, match="Cannot connect to the Duepi relay: no reply"):
         asyncio.run(coordinator._async_update_data())
+
+
+def test_turn_on_in_standby_becomes_an_already_on_ui_error(
+    duepi_test_modules: SimpleNamespace,
+) -> None:
+    """protects=a turn-on in eco stand-by tells the user the stove is already on
+    and nothing was sent (issue #19); fails_when=the stand-by refusal is shown as
+    "busy" or leaks raw; no_claim=frontend text."""
+    duepi = duepi_test_modules
+
+    class StandbyClient(RelayLikeClient):
+        async def async_turn_on(self, **_kwargs: object) -> None:
+            raise duepi.api.DuepiAlreadyOnError("stand-by")
+
+    coordinator = _coordinator(duepi, StandbyClient(), [])
+    coordinator.async_set_updated_data(_state(duepi, real_power=0, status="Standby"))
+    exceptions = importlib.import_module("homeassistant.exceptions")
+    with pytest.raises(exceptions.HomeAssistantError) as err:
+        asyncio.run(coordinator.async_turn_on())
+    assert err.value.translation_key == "already_on"
+    assert err.value.translation_domain == "duepi"

@@ -161,6 +161,10 @@ class DuepiStartRefusedError(DuepiApiError):
     """Turning the stove on was refused (busy, in alarm, or a start was just sent)."""
 
 
+class DuepiAlreadyOnError(DuepiStartRefusedError):
+    """Turning the stove on sent nothing: it is already on (eco stand-by)."""
+
+
 class DuepiServerError(DuepiConnectionError):
     """A transient server-side HTTP failure eligible for one read retry."""
 

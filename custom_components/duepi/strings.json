@@ -144,6 +144,9 @@
     "stove_off": {
       "message": "The stove is not heating. Turn it on, or wait for it to reach stable heating, before changing the power."
     },
+    "already_on": {
+      "message": "The stove is already on, in eco stand-by: it restarts heating by itself when the room cools down. Nothing was sent to it."
+    },
     "start_refused": {
       "message": "The stove cannot be started now: it is busy (cleaning or shutting down), reports an error, a start was requested less than a minute ago, or the integration was loaded less than a minute ago."
     }

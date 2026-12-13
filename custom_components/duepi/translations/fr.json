@@ -144,6 +144,9 @@
     "stove_off": {
       "message": "Le poêle n'est pas en chauffe. Allumez-le, ou attendez qu'il soit en chauffe stable, avant de changer la puissance."
     },
+    "already_on": {
+      "message": "Le poêle est déjà allumé, en stand-by éco : il reprend la chauffe tout seul quand la pièce se refroidit. Aucune commande ne lui a été envoyée."
+    },
     "start_refused": {
       "message": "Le poêle ne peut pas être allumé maintenant : il est occupé (nettoyage ou arrêt en cours), signale une erreur, un allumage a été demandé il y a moins d'une minute, ou l'intégration a été chargée il y a moins d'une minute."
     }
