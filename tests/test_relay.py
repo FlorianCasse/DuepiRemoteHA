@@ -1513,3 +1513,82 @@ def test_setpoint_set_in_standby_is_sent_once_heating_resumes(relay) -> None:
     server, in_standby = run(scenario())
     assert in_standby == []
     assert _writes(server) == ["RF2140"]
+
+
+def _read_frame_from_chunks(relay, chunks: list[bytes]):
+    """Run _Session._read_frame on bytes fed in separate TCP-like segments."""
+
+    async def scenario():
+        reader = asyncio.StreamReader()
+        session = relay._Session(reader, None, relay.derive_key(CODE))
+
+        async def feed():
+            for chunk in chunks:
+                reader.feed_data(chunk)
+                # Let the reader consume this segment before the next one.
+                await asyncio.sleep(0.01)
+
+        feeder = asyncio.create_task(feed())
+        try:
+            return await session._read_frame("RD9000")
+        finally:
+            feeder.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await feeder
+
+    return run(scenario())
+
+
+def _reply_frame(relay) -> bytes:
+    return relay.encode_frame(relay.derive_key(CODE), "020100")
+
+
+# Junk is counted whatever the segmentation: before an ESC, ended by "&" or not,
+# and in front of a skipped cleartext frame (review of PR #21).
+_CLEAR = b"\x1b00010021&"
+
+
+@pytest.mark.parametrize(
+    ("layout", "junk_bytes"),
+    [
+        ("amp_then_frame", 512),
+        ("amp_then_prefix", 512),
+        ("no_amp", 512),
+        ("before_cleartext", 512),
+        ("amp_then_prefix", 513),
+        ("amp_then_frame", 513),
+        ("no_amp", 513),
+        ("before_cleartext", 513),
+        ("reviewer_576", 576),
+    ],
+)
+def test_discard_limit_does_not_depend_on_segmentation(relay, layout, junk_bytes) -> None:
+    """protects=at most 512 junk bytes are discarded for one reply, however TCP
+    splits them (review of PR #21: 511 bytes + "&", then 64 bytes before the
+    ESC were accepted); fails_when=bytes before a frame start or before a
+    cleartext frame go uncounted; no_claim=real relay segmentation."""
+    frame = _reply_frame(relay)
+    if layout == "amp_then_frame":
+        chunks = [b"x" * (junk_bytes - 1) + b"&", frame]
+    elif layout == "amp_then_prefix":
+        chunks = [b"x" * 255 + b"&", b"y" * (junk_bytes - 256) + frame]
+    elif layout == "no_amp":
+        chunks = [b"y" * 256, b"y" * (junk_bytes - 256), frame]
+    elif layout == "before_cleartext":
+        chunks = [b"y" * 300 + _CLEAR, b"z" * (junk_bytes - 300), frame]
+    else:  # reviewer's scenario: 511 + "&", then 64 bytes and a complete frame
+        chunks = [b"x" * 511 + b"&", b"y" * 64 + frame]
+    if junk_bytes <= 512:
+        assert _read_frame_from_chunks(relay, chunks) == frame
+    else:
+        with pytest.raises(relay.DuepiTransportError, match="no frame start"):
+            _read_frame_from_chunks(relay, chunks)
+
+
+def test_frame_split_across_segments_is_reassembled(relay) -> None:
+    """protects=a reply split anywhere, even after its ESC, is still read and
+    nothing of it is counted as junk; fails_when=a partial frame is discarded;
+    no_claim=real relay segmentation."""
+    frame = _reply_frame(relay)
+    chunks = [b"x" * 100 + frame[:1], frame[1:10], frame[10:]]
+    assert _read_frame_from_chunks(relay, chunks) == frame

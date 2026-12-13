@@ -323,37 +323,43 @@ class _Session:
         During ignition the relay was seen sending a cleartext frame
         (ESC + 8 hex chars + "&") before the encrypted reply. Cleartext is not
         authenticated by the device key, so it is never used as stove state.
-        Bytes ending in "&" with no frame start before them (the tail of an
-        earlier frame, issue #19) are discarded too, up to _MAX_DISCARD_BYTES;
-        the whole wait for one frame is capped at FRAME_TIMEOUT.
+        A frame starts at the last ESC before its "&" (ESC is not a base64
+        character), so every byte before that ESC is junk (the tail of an
+        earlier frame, issue #19): it is discarded and counted, whatever the
+        TCP segmentation, and more than _MAX_DISCARD_BYTES of it in one reply
+        is an error. The whole wait for one frame is capped at FRAME_TIMEOUT.
         """
         buffer = b""
         discarded = 0
         deadline = asyncio.get_running_loop().time() + FRAME_TIMEOUT
         while True:
-            end = buffer.find(_FRAME_END)
-            while end != -1:
-                start = buffer.rfind(_FRAME_START, 0, end)
+            while True:
+                end = buffer.find(_FRAME_END)
+                start = buffer.rfind(_FRAME_START, 0, len(buffer) if end == -1 else end)
                 if start == -1:
-                    # Not a frame: drop it and wait for the real reply. Never
-                    # reported as a wrong device code.
-                    discarded += end + 1
-                    buffer = buffer[end + 1 :]
+                    # No frame start yet: everything up to "&" (or all of it)
+                    # is junk. Never reported as a wrong device code.
+                    junk = len(buffer) if end == -1 else end + 1
+                else:
+                    junk = start
+                if junk:
+                    discarded += junk
+                    buffer = buffer[junk:]
                     if discarded > _MAX_DISCARD_BYTES:
                         raise DuepiTransportError(
                             f"Relay reply to {command} has no frame start"
                         )
                     _LOGGER.debug(
                         "Discarded %d bytes without a frame start while waiting for %s",
-                        end + 1,
+                        junk,
                         command,
                     )
-                    end = buffer.find(_FRAME_END)
                     continue
-                frame, buffer = buffer[start : end + 1], buffer[end + 1 :]
+                if end == -1:
+                    break  # A frame start without its end yet: read more.
+                frame, buffer = buffer[: end + 1], buffer[end + 1 :]
                 if _CLEARTEXT_FRAME.fullmatch(frame):
                     _LOGGER.debug("Skipping cleartext relay frame while waiting for %s", command)
-                    end = buffer.find(_FRAME_END)
                     continue
                 return frame
             if len(buffer) > _MAX_FRAME_BYTES:
