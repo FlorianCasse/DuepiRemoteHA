@@ -1296,3 +1296,65 @@ def test_relay_device_page_does_not_link_to_the_cloud(
     cloud_info = device.build_device_info("0123456789abcdef01234567")
     assert "configuration_url" not in relay_info
     assert cloud_info["configuration_url"] == "https://dpremoteiot.com/dashboard"
+
+
+# --- Issue #19: frame resync, phase families, eco stand-by -------------------
+
+
+@pytest.mark.parametrize("junk", [b"0021&", b"\x00\x00&", b"0021&ab&"])
+def test_bytes_without_a_frame_start_are_discarded(relay, junk: bytes) -> None:
+    """protects=a reply preceded by a frame tail without ESC is still read (issue
+    #19.1); fails_when=the read aborts with "no frame start" or the junk is
+    decoded as the reply; no_claim=where the real relay's stray bytes come from."""
+
+    async def scenario():
+        async with FakeRelay(relay) as server:
+            server.registers.update(HEATING_REGISTERS)
+            server.cleartext_prefix = junk
+            client = _client(relay, server)
+            return await client.async_get_stove_state()
+
+    state = run(scenario())
+    assert state.phase == 0x0201
+    assert state.real_power == 5
+
+
+def test_discarding_bytes_without_a_frame_start_is_bounded(relay) -> None:
+    """protects=a relay sending only junk frames cannot keep a read alive (issue
+    #19.1 bound); fails_when=the discard limit is removed; no_claim=real relay
+    output."""
+
+    async def scenario():
+        async with FakeRelay(relay) as server:
+            server.raw_reply = b"ab&" * 200
+            client = _client(relay, server)
+            with pytest.raises(relay.DuepiTransportError) as err:
+                await client.async_read_register("RD9000")
+            return err.value
+
+    error = run(scenario())
+    assert not isinstance(error, relay.DuepiProtocolError)
+    assert "no frame start" in str(error)
+
+
+def test_waiting_for_a_frame_after_junk_is_capped(
+    relay, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """protects=the wait for one reply is capped at FRAME_TIMEOUT in total, junk
+    included (issue #19.1 timeout); fails_when=each discarded chunk restarts the
+    timer; no_claim=real relay timings."""
+    monkeypatch.setattr(relay, "FRAME_TIMEOUT", 0.3)
+
+    async def scenario():
+        async with FakeRelay(relay) as server:
+            server.raw_reply = b"x&"
+            client = _client(relay, server)
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            with pytest.raises(relay.DuepiTransportError) as err:
+                await client.async_read_register("RD9000")
+            return err.value, loop.time() - started
+
+    error, elapsed = run(scenario())
+    assert "No relay reply" in str(error)
+    assert elapsed < 2

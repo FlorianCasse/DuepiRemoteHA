@@ -78,6 +78,8 @@ LOCK_WAIT = 20.0
 # MyDPRemote keeps its own setpoint.
 QUEUED_SETPOINT_WINDOW = 3600.0
 _MAX_FRAME_BYTES = 512
+# Bytes without a frame start discarded while waiting for one reply.
+_MAX_DISCARD_BYTES = _MAX_FRAME_BYTES
 
 _READ_COMMAND = re.compile(r"^R[CD][0-9A-F]{4}$")
 _WRITE_COMMAND = re.compile(r"^RF00[0-5]0$|^RF2[0-9A-F]{2}0$")
@@ -301,21 +303,38 @@ class _Session:
         return decode_frame(self._key, frame)
 
     async def _read_frame(self, command: str) -> bytes:
-        """Return the next encrypted frame, skipping unsolicited cleartext ones.
+        """Return the next encrypted frame, skipping what cannot be one.
 
         During ignition the relay was seen sending a cleartext frame
         (ESC + 8 hex chars + "&") before the encrypted reply. Cleartext is not
         authenticated by the device key, so it is never used as stove state.
+        Bytes ending in "&" with no frame start before them (the tail of an
+        earlier frame, issue #19) are discarded too, up to _MAX_DISCARD_BYTES;
+        the whole wait for one frame is capped at FRAME_TIMEOUT.
         """
         buffer = b""
+        discarded = 0
+        deadline = asyncio.get_running_loop().time() + FRAME_TIMEOUT
         while True:
             end = buffer.find(_FRAME_END)
             while end != -1:
                 start = buffer.rfind(_FRAME_START, 0, end)
                 if start == -1:
-                    # Malformed relay output, not a decryption failure: never
+                    # Not a frame: drop it and wait for the real reply. Never
                     # reported as a wrong device code.
-                    raise DuepiTransportError(f"Relay reply to {command} has no frame start")
+                    discarded += end + 1
+                    buffer = buffer[end + 1 :]
+                    if discarded > _MAX_DISCARD_BYTES:
+                        raise DuepiTransportError(
+                            f"Relay reply to {command} has no frame start"
+                        )
+                    _LOGGER.debug(
+                        "Discarded %d bytes without a frame start while waiting for %s",
+                        end + 1,
+                        command,
+                    )
+                    end = buffer.find(_FRAME_END)
+                    continue
                 frame, buffer = buffer[start : end + 1], buffer[end + 1 :]
                 if _CLEARTEXT_FRAME.fullmatch(frame):
                     _LOGGER.debug("Skipping cleartext relay frame while waiting for %s", command)
@@ -324,8 +343,11 @@ class _Session:
                 return frame
             if len(buffer) > _MAX_FRAME_BYTES:
                 raise DuepiTransportError(f"Relay reply to {command} is too long")
+            time_left = deadline - asyncio.get_running_loop().time()
             try:
-                chunk = await asyncio.wait_for(self._reader.read(256), FRAME_TIMEOUT)
+                if time_left <= 0:
+                    raise TimeoutError
+                chunk = await asyncio.wait_for(self._reader.read(256), time_left)
             except TimeoutError as err:
                 raise DuepiTransportError(f"No relay reply to {command}") from err
             if not chunk:
