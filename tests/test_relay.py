@@ -1346,21 +1346,42 @@ def test_waiting_for_a_frame_after_junk_is_capped(
 ) -> None:
     """protects=the wait for one reply is capped at FRAME_TIMEOUT in total, junk
     included (issue #19.1 timeout); fails_when=each discarded chunk restarts the
-    timer; no_claim=real relay timings."""
+    timer, so a relay trickling junk holds the read for the whole trickle;
+    no_claim=real relay timings."""
     monkeypatch.setattr(relay, "FRAME_TIMEOUT", 0.3)
 
+    async def trickle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # Junk without a frame start every 50 ms for 3 s, never a reply.
+        try:
+            await reader.readuntil(b"#")
+            await reader.readuntil(b"&")
+            for _ in range(60):
+                writer.write(b"x&")
+                await writer.drain()
+                await asyncio.sleep(0.05)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
     async def scenario():
-        async with FakeRelay(relay) as server:
-            server.raw_reply = b"x&"
-            client = _client(relay, server)
+        server = await asyncio.start_server(trickle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            client = relay.DuepiRelayClient("127.0.0.1", port, CODE)
             loop = asyncio.get_running_loop()
             started = loop.time()
             with pytest.raises(relay.DuepiTransportError) as err:
                 await client.async_read_register("RD9000")
             return err.value, loop.time() - started
+        finally:
+            server.close()
+            await server.wait_closed()
 
     error, elapsed = run(scenario())
     assert "No relay reply" in str(error)
+    # gstack-timing-ok: the regression holds the read for the 3 s trickle; the
+    # cap ends it after 0.3 s, so 2 s leaves a wide margin on a slow machine.
     assert elapsed < 2
 
 
